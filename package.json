@@ -1,8 +1,11 @@
 {
   "name": "free-be-account",
-  "version": "0.0.39",
+  "version": "0.0.40",
   "main": "index.js",
   "license": "UNLICENSED",
+  "scripts": {
+    "test": "node --test"
+  },
   "repository": {
     "type": "git",
     "url": "https://github.com/freeeis/free-be-account.git"

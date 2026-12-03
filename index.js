@@ -6,11 +6,12 @@
 var svgCaptcha = require('svg-captcha');
 const passport = require('passport');
 const LocalStrategy = require('passport-local').Strategy;
-const {v1: uuidv1} = require('uuid');
+const {v1: uuidv1, v4: uuidv4} = require('uuid');
 const { RedisStore } = require("connect-redis");
 const session = require("express-session");
 
 const crypto = require("./crypto");
+const loginSessions = require('./session');
 const { clearPermission, getPermissionPathList, verifyPassword, encryptPwd } = require('./utils');
 const { AccountAuditStatus } = require('./enum');
 const sms = require('./sms');
@@ -199,19 +200,22 @@ async function clear_cache_token_by_user_id (app, id) {
                 await app.cache.del(k);
         }
     }
+
+    await loginSessions.clear_user_sessions(app, id);
 }
 
 async function generate_new_access_token_pwd (app, userId, oldToken, keepToken = '', isWx = false) {
     let uuid = keepToken || uuidv1();
 
     // remove the old one from cache
-    app.cache.del(oldToken);
+    await app.cache.del(oldToken);
     // cache.del(oldToken);
     await clear_cache_token_by_user_id(app, userId);
 
     // add the new one to the cache
-
-    app.cache.put(uuid, { userId: userId, type: isWx ? 'wx' : 'pwd' }, app.config['cacheTimeout']);
+    // 令牌即会话，因此同时记录会话信息
+    await app.cache.put(uuid, { userId: userId, type: isWx ? 'wx' : 'pwd', sid: uuidv4(), loginAt: Date.now() }, app.config['cacheTimeout']);
+    await loginSessions.add_user_session(app, userId, uuid);
     // cache.put(uuid, { userId: userId, type: 'pwd' }, app.config['cacheTimeout']);
 
     return uuid;
@@ -252,6 +256,49 @@ module.exports = (app) => ({
         userWhiteList: [],
         customizeControlList: [],
         keepTokenAccounts: ['demo'],
+
+        // 多端登录（多会话）配置
+        //
+        // 取值优先级（高优先级命中后不再往下看）：
+        //   accounts（具名账号） > keepTokenAccounts（既有配置，不限登录数）
+        //   > rules（条件规则） > 全局 max 兜底
+        //
+        // 以下配置项都可以写成函数，调用时传入 (user, m)：
+        //   user - 当前账号对象（UserName/PhoneNumber/Org/Profile 等）
+        //   m    - 模块实例（可经 m.app 访问数据库等）
+        // 函数可以是异步的，返回值会被当作对应的配置值使用。
+        multiDevice: {
+            // 默认允许的并发登录数（会话数）。1 表示后登录踢掉先登录，与单设备登录行为一致
+            max: 1,
+            // 按账号覆盖。键为 UserName 或 PhoneNumber，值为该账号的规则：
+            //   数字   - 该账号允许的并发登录数
+            //   对象   - { max, onLimit }，逐项覆盖默认策略
+            //   函数   - (user, m) => 数字 | { max, onLimit }，按当前账号动态决定
+            //
+            // accounts 也可以写成数组，每一项是一行（键为账号名，值为该账号的规则）；
+            // 某一行也可以是函数，返回的对象/数组会继续展开为账号规则。
+            accounts: {
+                // 'admin': 3,
+                // '13800138000': 5,
+                // 'vip': (user, m) => user.Org === 'vip' ? 5 : 1,
+            },
+            // 条件规则，按顺序执行，第一条返回非 undefined 的生效：
+            //   返回 undefined - 不匹配，继续下一条
+            //   返回数字       - 该账号允许的并发登录数
+            //   返回 { max, onLimit } - 逐项覆盖默认策略
+            // 用它表达按业务条件动态决定的规则，无需枚举账号。
+            rules: [
+                // (user, m) => user.Org === 'orgY' ? { max: 10 } : undefined,
+                // (user, m) => user.Org === 'orgX' ? { max: 5 } : undefined,
+            ],
+            // 超过上限时的处理方式：
+            //   kickOldest - 踢掉最早的会话，让本次登录生效（默认）
+            //   reject     - 拒绝本次登录，已有的会话全部保留
+            onLimit: 'kickOldest',
+            // 客户端可上报的设备标识请求头（可选），不影响登录判定
+            deviceHeader: 'x-device-id',
+        },
+
         strategy: 'local',
         defaultAccountName: 'admin',
         defaultAccountPwd: 'adminadmin',
@@ -529,7 +576,10 @@ module.exports = (app) => ({
             return false;
         }
 
-        await req.app.cache.put(access_token, { userId: id, type: cacheData.type }, req.app.config['cacheTimeout']);
+        // 刷新令牌有效期，同时保留原有的会话信息（sid/loginAt/ua/deviceId）
+        await req.app.cache.put(access_token, { ...cacheData, userId: id, type: cacheData.type }, req.app.config['cacheTimeout']);
+        await loginSessions.get_user_sessions(req.app, id);
+        await loginSessions.add_user_session(req.app, id, access_token);
         // cache.put(access_token, { userId: id, type: cacheData.type }, req.app.config['cacheTimeout']);
         req.user = user;
 
@@ -643,6 +693,8 @@ module.exports = (app) => ({
     },
     clear_cache_token_by_user_id,
     generate_new_access_token_pwd,
+    get_user_sessions: (app, id) => loginSessions.get_user_sessions(app, id),
+    resolve_login_policy: (m, user) => loginSessions.resolve_login_policy(m, user),
     hooks: {
         onBegin: (app) => {
             app.use(passport.initialize());
@@ -1187,14 +1239,63 @@ module.exports = (app) => ({
                     let access_token = req.cookies.token || req.header('Authorization');
                     let token;
 
-                    if ((req.user && req.user.UserName && m.config['keepTokenAccounts'].indexOf(req.user.UserName) >= 0) ||
-                        (req.user && req.user.PhoneNumber && m.config['keepTokenAccounts'].indexOf(req.user.PhoneNumber) >= 0)) {
-                        // keep token
-                        const kt = await app.cache.get(`_keep_token_${req.user.id}`);
-                        token = await generate_new_access_token_pwd(app, req.user.id, access_token, kt, req.user.isWx);
-                        app.cache.set(`_keep_token_${req.user.id}`, token);
-                    } else {
-                        token = await generate_new_access_token_pwd(app, req.user.id, access_token, null, req.user.isWx);
+                    // 该账号允许的并发登录数（会话数）及超限处理方式
+                    const multiDevice = m.config['multiDevice'] || {};
+
+                    let policy;
+                    try {
+                        policy = await loginSessions.resolve_login_policy(m, req.user);
+                    } catch (ex) {
+                        // 配置里的函数可能出错（如访问数据库失败），不能让请求一直挂着
+                        app.logger.error(ex.message);
+                        res.makeError(500, app.get('env') === 'production'
+                            ? 'System error, please contact with the system administrator!'
+                            : (ex.message || 'Failed to resolve login policy!'), m);
+                        return next('route');
+                    }
+
+                    const maxLogins = policy.max;
+                    const onLimit = policy.onLimit;
+
+                    // 该账号当前已有的登录会话，本次请求携带的旧令牌即将被替换，不占用名额
+                    const sessions = await loginSessions.get_user_sessions(app, req.user.id);
+                    const others = sessions.filter(s => s.token !== access_token);
+
+                    if (others.length >= maxLogins) {
+                        if (onLimit === 'reject') {
+                            res.makeError(409, 'Too many active logins', m);
+                            return next('route');
+                        }
+
+                        // kickOldest: 踢掉最早的会话，腾出名额给本次登录
+                        const toKick = loginSessions.pick_sessions_to_kick(others, maxLogins);
+                        for (let i = 0; i < toKick.length; i += 1) {
+                            await app.cache.del(toKick[i].token);
+                            await loginSessions.remove_user_session(app, req.user.id, toKick[i].token);
+                        }
+                    }
+
+                    // 作废本次请求携带的旧令牌
+                    if (access_token) {
+                        await app.cache.del(access_token);
+                        await loginSessions.remove_user_session(app, req.user.id, access_token);
+                    }
+
+                    // 本次登录生成独立令牌，并记录会话信息
+                    token = uuidv1();
+                    await app.cache.put(token, {
+                        userId: req.user.id,
+                        type: req.user.isWx ? 'wx' : 'pwd',
+                        sid: uuidv4(),
+                        loginAt: Date.now(),
+                        ua: req.header('user-agent') || '',
+                        deviceId: req.header(multiDevice.deviceHeader || 'x-device-id') || '',
+                    }, app.config['cacheTimeout']);
+                    try {
+                        await loginSessions.add_user_session(app, req.user.id, token);
+                    } catch (ex) {
+                        await app.cache.del(token);
+                        throw ex;
                     }
 
                     res.cookie('token', token, {
@@ -1216,7 +1317,7 @@ module.exports = (app) => ({
             );
 
             app.post(`${app.config['baseUrl'] || ''}/logout`,
-                (req, res, next) => {
+                async (req, res, next) => {
                     let access_token = req.cookies.token || req.header('Authorization');
 
                     // call logout of the passport
@@ -1229,11 +1330,12 @@ module.exports = (app) => ({
                     // clear the cached token
                     res.clearCookie('token');
 
-                    // clear cached data when the account is not in the keep token list
-                    // app.cache.del(access_token);
-                    if (access_token && (req.user && req.user.UserName && m.config['keepTokenAccounts'].indexOf(req.user.UserName) < 0) &&
-                        (req.user && req.user.PhoneNumber && m.config['keepTokenAccounts'].indexOf(req.user.PhoneNumber) < 0)) {
-                        app.cache.del(access_token);
+                    // 只作废本次登录对应的令牌，其它设备/浏览器的会话不受影响
+                    if (access_token) {
+                        await app.cache.del(access_token);
+                        if (req.user && req.user.id) {
+                            await loginSessions.remove_user_session(app, req.user.id, access_token);
+                        }
                     }
 
                     res.locals.data = {};
